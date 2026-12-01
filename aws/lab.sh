@@ -5,6 +5,8 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # shellcheck source=scripts/lab_state.sh
 source "$root/scripts/lab_state.sh"
 export AWS_PAGER=''
+# Windows Python cannot open MSYS/POSIX paths; convert when running under Git Bash.
+winpath() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi; }
 region=${AWS_REGION:-us-east-1}
 name=${LAB_NAME:?Set LAB_NAME to a unique day16- name.}
 action=${1:-}
@@ -18,7 +20,7 @@ key_input=''
 [[ $region =~ ^[a-z0-9-]+$ ]] || { echo "Invalid AWS_REGION." >&2; exit 2; }
 
 if [[ $action == deploy || $action == deploy-tf || $action == create-secret ]]; then
-  settings=$(python3 "$root/app/read_key.py" "$env_file" --settings)
+  settings=$(python3 "$(winpath "$root/app/read_key.py")" "$(winpath "$env_file")" --settings)
   read -r provider model <<< "$settings"
   if [[ $provider == openrouter && -z $external_key_arn ]]; then
     external_key_arn=${AWS_OPENROUTER_SECRET_ARN:-}
@@ -62,20 +64,25 @@ apply_stack() {
     role_flags=(--role-arn "$AWS_CLOUDFORMATION_ROLE_ARN")
   fi
   if [[ $# == 0 ]]; then
-    aw cloudformation create-stack --stack-name "$name" --template-body "file://$root/aws/infra.yaml" \
+      aw cloudformation create-stack --stack-name "$name" --template-body "$(cat "$root/aws/infra.yaml")" \
       --capabilities CAPABILITY_IAM --tags "Key=course,Value=day16" "Key=day16_owner,Value=$owner" \
       "${role_flags[@]+"${role_flags[@]}"}" --parameters "ParameterKey=StudentCidr,ParameterValue=$student_cidr"
     aw cloudformation wait stack-create-complete --stack-name "$name"
     return
   fi
-  aw cloudformation deploy --stack-name "$name" --template-file "$root/aws/infra.yaml" \
+    aw cloudformation deploy --stack-name "$name" --template-file "$(winpath "$root/aws/infra.yaml")" \
     --capabilities CAPABILITY_IAM --tags course=day16 "day16_owner=$owner" --no-fail-on-empty-changeset \
     "${role_flags[@]+"${role_flags[@]}"}" --parameter-overrides "StudentCidr=$student_cidr" "$@"
 }
 
 parameter_arn() {
-  aw ssm describe-parameters --parameter-filters "Key=Name,Option=Equals,Values=$1" \
+  # Git Bash converts /day16/... args into Windows paths, so pass the name via stdin.
+  local filter_file
+  filter_file=$(mktemp)
+  printf '%s' "$1" | python3 -c 'import json,sys; p=sys.stdin.read(); json.dump({"ParameterFilters":[{"Key":"Name","Option":"Equals","Values":[p]}]}, open(sys.argv[1],"w"))' "$filter_file"
+  aw ssm describe-parameters --cli-input-json "file://$(winpath "$filter_file")" \
     --query 'Parameters[0].ARN' --output text
+  rm -f "$filter_file"
 }
 
 image_digest() {
@@ -84,9 +91,27 @@ image_digest() {
   current=$(aw ecr list-images --repository-name "$name" --filter tagStatus=TAGGED \
     --query "imageIds[?imageTag=='$release'].imageDigest | [0]" --output text) || return
   if [[ $current == None ]]; then
-    aw ecr get-login-password | docker login --username AWS --password-stdin "$registry" >&2 || return
+    # On Windows/Git Bash, docker login fails with "The stub received bad data" because
+    # it writes to Windows Credential Manager. Write the ECR token straight into the
+    # Docker config instead, keeping the existing plugin setup, then push.
+    docker_config="${DOCKER_CONFIG:-$HOME/.docker/config.json}"
+    [[ -f $docker_config ]] || { echo "Docker config not found: $docker_config" >&2; return 1; }
+    docker_config_backup=$(mktemp)
+    cp "$docker_config" "$docker_config_backup"
+    trap 'cp "$docker_config_backup" "$docker_config"; rm -f "$docker_config_backup"' EXIT
+    ecr_token=$(aw ecr get-login-password) || return
+    DOCKER_CONFIG=$(winpath "$docker_config") python3 -c '
+import base64, json, os, sys
+path, registry, token = sys.argv[1:4]
+with open(path) as f:
+    cfg = json.load(f)
+cfg.pop("credsStore", None)
+cfg.setdefault("auths", {})[registry] = {"auth": base64.b64encode(("AWS:" + token).encode()).decode()}
+with open(path, "w") as f:
+    json.dump(cfg, f, indent=2)
+' "$docker_config" "$registry" "$ecr_token" || return
     docker buildx build --platform linux/amd64 --provenance=false --push \
-      --tag "$repository:$release" "$root/app" >&2 || return
+      --tag "$repository:$release" "$(winpath "$root/app")" >&2 || return
     current=$(aw ecr describe-images --repository-name "$name" --image-ids "imageTag=$release" \
       --query 'imageDetails[0].imageDigest' --output text) || return
   fi
@@ -106,10 +131,13 @@ runtime_key_arn() {
     umask 077
     key_input=$(mktemp)
     trap 'rm -f "$key_input"' EXIT
-    python3 "$root/app/read_key.py" "$env_file" |
-      python3 -c 'import json,sys; json.dump({"Name":sys.argv[1],"Value":sys.stdin.read(),"Type":"SecureString","Tags":[{"Key":"course","Value":"day16"}]}, sys.stdout)' \
-        "$parameter" > "$key_input" || return
-    aw ssm put-parameter --cli-input-json "file://$key_input" --output text >/dev/null || return
+    name_file=$(mktemp)
+    printf '%s' "$parameter" > "$name_file"
+    python3 "$(winpath "$root/app/read_key.py")" "$(winpath "$env_file")" |
+      python3 -c 'import json,sys; name=open(sys.argv[1]).read(); json.dump({"Name":name,"Value":sys.stdin.read(),"Type":"SecureString","Tags":[{"Key":"course","Value":"day16"}]}, sys.stdout)' \
+        "$name_file" > "$key_input" || return
+    rm -f "$name_file"
+    aw ssm put-parameter --cli-input-json "$(cat "$key_input")" --output text >/dev/null || return
     arn=$(parameter_arn "$parameter") || return
   fi
 
@@ -117,18 +145,27 @@ runtime_key_arn() {
   printf '%s\n' "$arn"
 }
 
+ssm_parameter_names() {
+  local filter_file
+  filter_file=$(mktemp)
+  printf '%s' "$1" | python3 -c 'import json,sys; p=sys.stdin.read(); json.dump({"ParameterFilters":[{"Key":"Name","Option":"BeginsWith","Values":[p]}]}, open(sys.argv[1],"w"))' "$filter_file"
+  aw ssm describe-parameters --cli-input-json "file://$(winpath "$filter_file")" \
+    --query 'Parameters[].Name' --output text
+  rm -f "$filter_file"
+}
+
 remove_lab_parameters() {
   local names
   local -a parameters
-  names=$(aw ssm describe-parameters \
-    --parameter-filters "Key=Name,Option=BeginsWith,Values=$parameter_root/llm-api-key/" \
-    --query 'Parameters[].Name' --output text)
+  names=$(ssm_parameter_names "$parameter_root/llm-api-key/")
   if [[ -n $names && $names != None ]]; then
     read -r -a parameters <<< "$names"
-    aw ssm delete-parameters --names "${parameters[@]}" >/dev/null
-    names=$(aw ssm describe-parameters \
-      --parameter-filters "Key=Name,Option=BeginsWith,Values=$parameter_root/llm-api-key/" \
-      --query 'Parameters[].Name' --output text)
+    local delete_file
+    delete_file=$(mktemp)
+    printf '%s\n' "${parameters[@]}" | python3 -c 'import json,sys; json.dump({"Names":sys.stdin.read().split()}, open(sys.argv[1],"w"))' "$delete_file"
+    aw ssm delete-parameters --cli-input-json "file://$(winpath "$delete_file")" >/dev/null
+    rm -f "$delete_file"
+    names=$(ssm_parameter_names "$parameter_root/llm-api-key/")
     [[ -z $names || $names == None ]] || { echo "Lab parameters are still listed. Retry cleanup." >&2; return 1; }
   fi
 }
@@ -192,7 +229,7 @@ terraform_lab() {
   if [[ ! -s $state ]] ||
     ! repository=$(terraform -chdir="$root/aws/terraform" output -state="$state" -json repository_url 2>/dev/null | jq -er 'strings | select(length>0)'); then
     if [[ -z $external_key_arn ]]; then
-      python3 "$root/app/read_key.py" "$env_file" >/dev/null
+      python3 "$(winpath "$root/app/read_key.py")" "$(winpath "$env_file")" >/dev/null
     fi
     TF_VAR_deployment=null terraform -chdir="$root/aws/terraform" apply \
       -state="$state" -auto-approve -input=false -no-color
@@ -234,16 +271,16 @@ case "$action" in
     umask 077
     key_input=$(mktemp)
     trap 'rm -f "$key_input"' EXIT
-    python3 "$root/app/read_key.py" "$env_file" > "$key_input"
+    python3 "$(winpath "$root/app/read_key.py")" "$(winpath "$env_file")" > "$key_input"
     aw secretsmanager create-secret --name "day16/$name/llm-api-key/$provider" \
-      --secret-string "file://$key_input" --tags Key=course,Value=day16 --query ARN --output text
+      --secret-string "$(cat "$key_input")" --tags Key=course,Value=day16 --query ARN --output text
     ;;
   endpoint) endpoint ;;
   verify)
     url=$(endpoint)
-    DAY16_SERVICE_URL="$url" python3 "$root/app/smoke.py"
+    DAY16_SERVICE_URL="$url" python3 "$(winpath "$root/app/smoke.py")"
     ;;
-  logs) aw logs tail "/ecs/$name" --since 30m ;;
+  logs) MSYS_NO_PATHCONV=1 aw logs tail "/ecs/$name" --since 30m ;;
   destroy)
     load_cli_state
     state=$(stack_state)
