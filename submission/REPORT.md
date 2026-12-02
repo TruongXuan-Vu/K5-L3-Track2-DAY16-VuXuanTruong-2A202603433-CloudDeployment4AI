@@ -4,7 +4,6 @@
 
 | Trường | Giá trị |
 | --- | --- |
-| Lớp | L3 |
 | Cloud và cách triển khai | AWS · CLI (`./aws/lab.sh deploy v1` / `./aws/lab.sh destroy`) |
 | Tên lab và Region | `day16-2a202603433` · `ap-southeast-2` |
 | Release, provider và model | `v1` · `openrouter` · `openai/gpt-4.1-mini` |
