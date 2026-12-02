@@ -4,6 +4,7 @@
 
 | Trường | Giá trị |
 | --- | --- |
+| Lớp | L3 |
 | Cloud và cách triển khai | AWS · CLI (`./aws/lab.sh deploy v1` / `./aws/lab.sh destroy`) |
 | Tên lab và Region | `day16-2a202603433` · `ap-southeast-2` |
 | Release, provider và model | `v1` · `openrouter` · `openai/gpt-4.1-mini` |
@@ -63,5 +64,5 @@ Lệnh chờ xóa CloudFormation stack (ECS service/task, ECR images, CloudWatch
 ## Phần tự chọn hoặc lỗi còn gặp
 
 - Đã thử lượt chạy với key Gemini (`gemini` / `gemini-3.6-flash`) trước đó: deploy và verify đầu tiên thành công, nhưng các lần verify sau gặp `GoogleRateLimitError` (502) do hết hạn mức API Gemini. Chuyển sang OpenRouter (`openai/gpt-4.1-mini`) thì verify thành công ổn định. Báo cáo dùng lượt chạy OpenRouter làm bằng chứng chính.
-- Không thực hiện phần L4 tự chọn (`v1 → v2 → v1`).
+- Lớp L3 chỉ yêu cầu phần core (CP0–CP4), nên không thực hiện phần tự chọn `v1 → v2 → v1` (dành cho L4).
 - Môi trường chạy trên Windows/Git Bash nên `aws/lab.sh` được điều chỉnh để convert đường dẫn Windows cho Python/CLI, ghi ECR auth thẳng vào Docker config (thay vì `docker login` bị lỗi Windows Credential Manager) và truyền SSM filter/delete qua file JSON. Các thay đổi này chỉ nhằm tương thích môi trường, không đổi logic triển khai.
